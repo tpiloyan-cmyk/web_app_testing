@@ -13,6 +13,52 @@ class StreamerPage(BasePage):
         )
         self.chat_label = page.locator("text=Chat").first
 
+    @staticmethod
+    def _video_ready_js() -> str:
+        return r"""
+        () => {
+          const video = document.querySelector('video');
+          if (!video) return false;
+          const ready = video.readyState >= 2;
+          const dur = video.duration;
+          const hasDuration = dur === Infinity || (Number.isFinite(dur) && dur > 0);
+          const hasBuffer = video.buffered && video.buffered.length > 0;
+          const progressed = video.currentTime > 0;
+          const playing = !video.paused;
+          // Autoplay can be blocked; treat "ready with duration" as acceptable.
+          return ready && (progressed || playing || hasBuffer || hasDuration);
+        }
+        """
+
+    def _has_live_indicator(self) -> bool:
+        try:
+            return self.live_indicator.first.is_visible(timeout=1000)
+        except Exception:
+            return False
+
+    def _is_video_ready_in_any_frame(self) -> bool:
+        for frame in self.page.frames:
+            try:
+                if bool(frame.evaluate(self._video_ready_js())):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _wait_until_playback_ready(self, timeout: int) -> bool:
+        """
+        Wait until the stream looks "ready" using Playwright-managed polling.
+
+        Note: `wait_for_function` evaluates in the main frame only; on Twitch the
+        player can also appear in iframes, so we fall back to a frame scan and/or
+        a LIVE indicator check if the main-frame wait times out.
+        """
+        try:
+            self.page.wait_for_function(self._video_ready_js(), timeout=timeout)
+            return True
+        except Exception:
+            return self._has_live_indicator() or self._is_video_ready_in_any_frame()
+
     def is_loaded(self, timeout: int = 15000) -> bool:
         """Verify the streamer page has loaded by checking for key elements."""
         try:
@@ -38,35 +84,49 @@ class StreamerPage(BasePage):
                     return el.getClientRects().length > 0;
                   };
 
+                  const anyVisible = (selector) => {
+                    try {
+                      return Array.from(document.querySelectorAll(selector)).some(isVisible);
+                    } catch (e) {
+                      return false;
+                    }
+                  };
+
                   const bodyText = (document.body && document.body.innerText)
                     ? document.body.innerText.toLowerCase()
                     : "";
                   const hasSlug = Boolean(slug) && bodyText.includes(String(slug).toLowerCase());
                   if (hasSlug) return true;
 
-                  const video = document.querySelector('video, [data-a-target="video-player"]');
-                  const header = document.querySelector('[data-a-target="stream-title"], h1, h2');
-                  const live = document.querySelector('[data-a-target="player-overlay-live-indicator"], [data-test-selector="live-indicator"]');
+                  const hasVideo = anyVisible('video') || anyVisible('[data-a-target="video-player"]');
+                  const hasHeader = anyVisible('[data-a-target="stream-title"]') || anyVisible('h1') || anyVisible('h2');
+                  const hasLive = anyVisible('[data-a-target="player-overlay-live-indicator"]') || anyVisible('[data-test-selector="live-indicator"]');
 
                   // "Chat" is hard to express as a stable CSS selector on Twitch;
-                  // an XPath lookup is a reasonable fallback.
-                  let chat = null;
+                  // an XPath lookup is a reasonable fallback (check ANY visible match).
+                  let hasChat = false;
                   try {
-                    chat = document.evaluate(
+                    const snap = document.evaluate(
                       "//*[normalize-space(text())='Chat']",
                       document,
                       null,
-                      XPathResult.FIRST_ORDERED_NODE_TYPE,
+                      XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
                       null
-                    ).singleNodeValue;
+                    );
+                    for (let i = 0; i < snap.snapshotLength; i++) {
+                      if (isVisible(snap.snapshotItem(i))) {
+                        hasChat = true;
+                        break;
+                      }
+                    }
                   } catch (e) {
-                    chat = null;
+                    hasChat = false;
                   }
 
-                  return isVisible(video) || isVisible(header) || isVisible(live) || isVisible(chat);
+                  return hasVideo || hasHeader || hasLive || hasChat;
                 }
                 """,
-                {"slug": channel_slug},
+                arg={"slug": channel_slug},
                 timeout=timeout,
             )
             return True
@@ -80,71 +140,15 @@ class StreamerPage(BasePage):
             self.page.wait_for_load_state("domcontentloaded")
             self.video_player.first.wait_for(state="visible", timeout=timeout)
 
-            def _playing_state() -> bool:
-                return bool(
-                    self.page.evaluate(
-                        """
-                        () => {
-                            const video = document.querySelector('video');
-                            if (!video) return false;
-                            const ready = video.readyState >= 2;
-                            const dur = video.duration;
-                            const hasDuration = dur === Infinity || (Number.isFinite(dur) && dur > 0);
-                            const hasBuffer = video.buffered && video.buffered.length > 0;
-                            const progressed = video.currentTime > 0;
-                            const playing = !video.paused;
-                            // Autoplay can be blocked; treat "ready with duration" as acceptable.
-                            return ready && (progressed || playing || hasBuffer || hasDuration);
-                        }
-                        """
-                    )
-                )
+            if self._wait_until_playback_ready(timeout=timeout):
+                return True
 
-            def _any_frame_playing_state() -> bool:
-                for frame in self.page.frames:
-                    try:
-                        ok = frame.evaluate(
-                            """
-                            () => {
-                                const video = document.querySelector('video');
-                                if (!video) return false;
-                                const ready = video.readyState >= 2;
-                                const dur = video.duration;
-                                const hasDuration = dur === Infinity || (Number.isFinite(dur) && dur > 0);
-                                const hasBuffer = video.buffered && video.buffered.length > 0;
-                                const progressed = video.currentTime > 0;
-                                const playing = !video.paused;
-                                return ready && (progressed || playing || hasBuffer || hasDuration);
-                            }
-                            """
-                        )
-                        if ok:
-                            return True
-                    except Exception:
-                        continue
+            if not attempt_start:
                 return False
 
-            def _has_live_indicator() -> bool:
-                try:
-                    return self.live_indicator.first.is_visible(timeout=1000)
-                except Exception:
-                    return False
-
-            elapsed = 0
-            step_ms = 500
-            while elapsed < timeout:
-                if _playing_state() or _any_frame_playing_state() or _has_live_indicator():
-                    return True
-                self.page.wait_for_timeout(step_ms)
-                elapsed += step_ms
-
-            if attempt_start:
-                # Try clicking the player to initiate playback, then re-check.
-                self.video_player.first.click()
-                self.page.wait_for_timeout(1000)
-                return _playing_state() or _any_frame_playing_state() or _has_live_indicator()
-
-            return False
+            # Try clicking the player to initiate playback, then re-check quickly.
+            self.video_player.first.click()
+            return self._wait_until_playback_ready(timeout=min(3000, timeout))
         except Exception:
             return False
 
