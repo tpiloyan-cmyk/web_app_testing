@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Pytest
+.pytest_cache/
+
+# Playwright
+playwright-report/
+trace.zip
+
+# Allure
+allure-results/
+allure-report/
+
+# Logs
+logs/
+artifacts/
+
+# VSCode
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,5 @@
+pytest==8.3.5
+playwright==1.48.0
+requests==2.32.4
+allure-pytest==2.15.3
+pydantic==2.10.6
